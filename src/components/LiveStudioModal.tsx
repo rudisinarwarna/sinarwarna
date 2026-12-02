@@ -70,6 +70,16 @@ function getPersonaLabel(id: string | undefined): string {
   return VOICE_OPTIONS.find((item) => item.id === id)?.label || 'Awen';
 }
 
+interface NavigatorAudioSession {
+  type: 'auto' | 'playback' | 'transient' | 'transient-solo' | 'ambient' | 'play-and-record';
+}
+
+function getNavigatorAudioSession(): NavigatorAudioSession | null {
+  if (typeof navigator === 'undefined') return null;
+  const nav = navigator as Navigator & { audioSession?: NavigatorAudioSession };
+  return nav.audioSession ?? null;
+}
+
 function downsampleTo16k(float32: Float32Array, inputSampleRate: number): Float32Array {
   if (inputSampleRate === 16000) return float32;
   const ratio = inputSampleRate / 16000;
@@ -301,6 +311,7 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
   const pendingEndCallRef = useRef(false);
   const autoCloseTimerRef = useRef<number | null>(null);
   const handleEndCallRef = useRef<() => void>(() => {});
+  const deviceChangeHandlerRef = useRef<(() => void) | null>(null);
 
   const applyAudioRouteToOutput = useCallback(async (mode: AudioRouteMode) => {
     const outCtx = outputAudioCtxRef.current;
@@ -321,6 +332,22 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
       }
     }
 
+    const audioSession = getNavigatorAudioSession();
+    if (audioSession) {
+      try {
+        if (mode === 'earpiece') {
+          audioSession.type = 'play-and-record';
+        } else {
+          if (audioSession.type === 'play-and-record') {
+            audioSession.type = 'playback';
+          }
+          audioSession.type = 'auto';
+        }
+      } catch {
+        // Ignore unsupported audioSession transitions
+      }
+    }
+
     if (outCtx) {
       const ctxWithSink = outCtx as unknown as {
         setSinkId?: (sinkId: string) => Promise<void>;
@@ -331,17 +358,21 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
             const devices = await navigator.mediaDevices.enumerateDevices();
             const audioOutputs = devices.filter((d) => d.kind === 'audiooutput');
             if (mode === 'earpiece') {
-              const earpiece = audioOutputs.find((d) =>
-                /earpiece|receiver|handset|ear|telephony/i.test(d.label)
+              const earpiece = audioOutputs.find(
+                (d) =>
+                  /(earpiece|receiver|handset|telephony|\bear\b)/i.test(d.label) &&
+                  !/speaker|loudspeaker/i.test(d.label)
               );
               if (earpiece?.deviceId) {
                 await ctxWithSink.setSinkId(earpiece.deviceId);
               }
             } else {
-              const speaker = audioOutputs.find((d) =>
-                /speaker|loudspeaker|default/i.test(d.label)
+              const speaker = audioOutputs.find(
+                (d) =>
+                  /(speakerphone|loudspeaker|built-in\s*speaker|\bspeaker\b)/i.test(d.label) &&
+                  !/earpiece|receiver|handset|telephony/i.test(d.label)
               );
-              await ctxWithSink.setSinkId(speaker?.deviceId || '');
+              await ctxWithSink.setSinkId(speaker ? speaker.deviceId : '');
             }
           } else if (mode === 'speaker') {
             await ctxWithSink.setSinkId('');
@@ -493,6 +524,23 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
     if (outputAudioCtxRef.current) {
       void outputAudioCtxRef.current.close().catch(() => {});
       outputAudioCtxRef.current = null;
+    }
+
+    if (deviceChangeHandlerRef.current && navigator.mediaDevices?.removeEventListener) {
+      navigator.mediaDevices.removeEventListener('devicechange', deviceChangeHandlerRef.current);
+      deviceChangeHandlerRef.current = null;
+    }
+
+    const audioSession = getNavigatorAudioSession();
+    if (audioSession) {
+      try {
+        if (audioSession.type === 'play-and-record') {
+          audioSession.type = 'playback';
+        }
+        audioSession.type = 'auto';
+      } catch {
+        // Ignore unsupported audioSession reset
+      }
     }
 
     if (wsRef.current) {
@@ -746,7 +794,12 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
 
       try {
         const inputCtx = new AudioContext({ sampleRate: 16000 });
-        const outputCtx = new AudioContext({ sampleRate: 24000 });
+        let outputCtx: AudioContext;
+        try {
+          outputCtx = new AudioContext({ sampleRate: 24000, latencyHint: 'playback' });
+        } catch {
+          outputCtx = new AudioContext({ sampleRate: 24000 });
+        }
         const keepAudioAwake = (ctx: AudioContext) => {
           ctx.onstatechange = () => {
             if (!isCurrentInit()) return;
@@ -786,6 +839,16 @@ export const LiveStudioModal: React.FC<LiveStudioModalProps> = ({
           return;
         }
         micStreamRef.current = micStream;
+        // Re-apply after mic stream opens so device labels and OS communication audio route are active
+        void applyAudioRouteToOutput(audioRouteRef.current);
+        if (navigator.mediaDevices?.addEventListener) {
+          const onDeviceChange = () => {
+            if (!isCurrentInit()) return;
+            void applyAudioRouteToOutput(audioRouteRef.current);
+          };
+          deviceChangeHandlerRef.current = onDeviceChange;
+          navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
+        }
 
         const idToken = await userRef.current?.getIdToken().catch(() => null);
         if (!isCurrentInit()) return;
